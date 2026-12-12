@@ -8,6 +8,7 @@ export interface AnalyzeRequestPayload {
   recognizedText?: string;
   imageBase64?: string;
   mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
+  maxOutputTokens?: number;
 }
 
 export interface AnalyzeResponsePayload {
@@ -25,12 +26,14 @@ export interface AnalyzeResponsePayload {
 export class GeminiServiceError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterSec?: number;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(message: string, status: number, code: string, retryAfterSec?: number) {
     super(message);
     this.name = 'GeminiServiceError';
     this.status = status;
     this.code = code;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -38,6 +41,28 @@ function sanitizeUpstreamMessage(raw: string): string {
   return raw
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
     .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+function extractRetryAfterSec(err: unknown): number | undefined {
+  const headers = (err as { headers?: Record<string, unknown>; response?: { headers?: Record<string, unknown> } })?.headers ??
+    (err as { response?: { headers?: Record<string, unknown> } })?.response?.headers;
+  const raw = headers && typeof headers === 'object' ? (headers['retry-after'] ?? headers['Retry-After']) : undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.ceil(raw);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const asSec = Number(trimmed);
+    if (Number.isFinite(asSec) && asSec > 0) {
+      return Math.ceil(asSec);
+    }
+    const asDate = Date.parse(trimmed);
+    if (Number.isFinite(asDate)) {
+      const diffSec = Math.ceil((asDate - Date.now()) / 1000);
+      if (diffSec > 0) return diffSec;
+    }
+  }
+  return undefined;
 }
 
 function getAiClient(): GoogleGenAI {
@@ -85,11 +110,20 @@ async function withRetries<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T>
         typeof (err as { status?: unknown })?.status === 'number'
           ? (err as { status: number }).status
           : 0;
-      const retryable = status === 429 || (status >= 500 && status < 600);
+      // Only retry transient server/rate-limit errors; never retry permanent 400/401/403/404 errors
+      const retryable = status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
       if (!retryable || attempt === maxAttempts) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+      const retryAfterSec = extractRetryAfterSec(err);
+      if (retryAfterSec && retryAfterSec > 4) {
+        // Respect long upstream Retry-After instead of spinning inside a short HTTP timeout
+        throw err;
+      }
+      const expBackoffMs = 450 * Math.pow(2, attempt - 1);
+      const jitterMs = Math.round(Math.random() * 200);
+      const delayMs = retryAfterSec ? Math.min(3500, retryAfterSec * 1000) : expBackoffMs + jitterMs;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
   throw lastErr;
@@ -102,6 +136,7 @@ function mapGeminiError(err: unknown): GeminiServiceError {
   const rawMessage = err instanceof Error ? err.message : 'Unexpected AI service error';
   const safeMessage = sanitizeUpstreamMessage(rawMessage);
   const rawStatus = (err as { status?: number })?.status;
+  const retryAfterSec = extractRetryAfterSec(err);
 
   if (rawStatus === 400 || /API_KEY_INVALID/i.test(safeMessage)) {
     return new GeminiServiceError(
@@ -118,10 +153,12 @@ function mapGeminiError(err: unknown): GeminiServiceError {
     );
   }
   if (rawStatus === 429 || /RESOURCE_EXHAUSTED/i.test(safeMessage)) {
+    const waitNote = retryAfterSec ? ` Retry after ~${retryAfterSec}s.` : ' Wait briefly or review your quota.';
     return new GeminiServiceError(
-      'Gemini API quota or rate limit reached. Wait briefly or review your quota.',
+      `Gemini API quota or rate limit reached.${waitNote}`,
       429,
-      'RESOURCE_EXHAUSTED'
+      'RESOURCE_EXHAUSTED',
+      retryAfterSec
     );
   }
   if (rawStatus === 404 || /NOT_FOUND/i.test(safeMessage)) {
@@ -136,7 +173,8 @@ function mapGeminiError(err: unknown): GeminiServiceError {
   return new GeminiServiceError(
     'The AI analysis service encountered a temporary upstream error. Please try again.',
     502,
-    'AI_UPSTREAM_ERROR'
+    'AI_UPSTREAM_ERROR',
+    retryAfterSec
   );
 }
 
@@ -145,11 +183,15 @@ export async function analyzePracticeQuestion(
 ): Promise<AnalyzeResponsePayload> {
   const ai = getAiClient();
   const hasImage = Boolean(payload.imageBase64 && payload.mimeType);
+  const maxOutputTokens = Math.max(
+    220,
+    Math.min(700, Math.round(payload.maxOutputTokens ?? 420))
+  );
 
   let contents: string | { parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> };
   if (hasImage && payload.imageBase64 && payload.mimeType) {
     const hintText = payload.question?.trim()
-      ? `\nOptional user context: ${payload.question.trim()}`
+      ? `\nOCR hint (verify against image): ${payload.question.trim().slice(0, 600)}`
       : '';
     contents = {
       parts: [
@@ -161,8 +203,7 @@ export async function analyzePracticeQuestion(
         },
         {
           text:
-            'Inspect this camera frame for an objective/multiple-choice or practice question centered or most prominent in view. ' +
-            'Read the question and its options directly from the image, identify the correct answer, and explain briefly.' +
+            'Extract the centered practice question and choices from this cropped region, solve it, and explain in 1-2 concise sentences.' +
             hintText,
         },
       ],
@@ -171,12 +212,14 @@ export async function analyzePracticeQuestion(
     const cleanQuestion = payload.question?.trim() ?? '';
     const options = payload.options ?? [];
     const optionsBlock =
-      options.length > 0 ? `\nOptions:\n${options.join('\n')}` : '\nOptions: None provided.';
+      options.length > 0 ? `\nOptions:\n${options.join('\n')}` : '';
     const rawBlock =
-      payload.recognizedText && payload.recognizedText.trim() !== cleanQuestion
-        ? `\nTranscript:\n${payload.recognizedText.trim().slice(0, 1500)}`
+      payload.recognizedText &&
+      payload.recognizedText.trim() !== cleanQuestion &&
+      options.length === 0
+        ? `\nContext:\n${payload.recognizedText.trim().slice(0, 900)}`
         : '';
-    contents = `Practice Question:\n${cleanQuestion}${optionsBlock}${rawBlock}`;
+    contents = `Question:\n${cleanQuestion}${optionsBlock}${rawBlock}`;
   }
 
   try {
@@ -187,58 +230,26 @@ export async function analyzePracticeQuestion(
           contents,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            maxOutputTokens,
             systemInstruction: [
-              'You are a precise academic practice assistant analyzing live study questions.',
-              'Rules:',
-              '1. If an image contains NO readable practice or objective question (e.g., blank page, blurry motion, keyboard, desk, unrelated scenery), set "hasQuestion" to false, "question" to "", "options" to [], "correctOption" to "N/A", "answer" to "No question in view", "explanation" to "No readable objective question was found in this frame.", and "confidence" to 0.',
-              '2. When a question IS present, set "hasQuestion" to true. Focus on the main/centered objective question if multiple appear on the page.',
-              '3. Transcribe the clean question in "question" and preserve visible choices in "options" (formatted like "A. ...", "B. ...").',
-              '4. Identify the correct option letter (e.g., "A", "B", "C", "D") in "correctOption" when options are provided; otherwise use "N/A".',
-              '5. Put the concise answer text in "answer" and a clear 1-3 sentence explanation in "explanation".',
-              '6. Never invent missing options, numbers, or unseen diagram values. If part of the question or a referenced diagram is missing/cut off/blurry, set "isIncomplete" to true, explain what is missing in "ambiguity", and keep "confidence" <= 0.55.',
-              '7. If the question is complete and clear, set "isIncomplete" to false and "ambiguity" to "".',
+              'Academic practice-question solver. Output compact JSON only.',
+              '1. If no readable question is present, set hasQuestion=false, question="", options=[], correctOption="N/A", answer="No question in view", explanation="No readable question detected.", confidence=0, ambiguity="", isIncomplete=false.',
+              '2. Otherwise set hasQuestion=true, transcribe the exact question and visible choices ("A. ..."), set correctOption ("A"-"E" or "N/A"), concise answer, and 1-2 sentence explanation.',
+              '3. Never invent missing text, options, numbers, or unseen diagrams. If cut off, blurry, or ambiguous, set isIncomplete=true, explain what is missing in ambiguity, and keep confidence<=0.55; otherwise isIncomplete=false, ambiguity="".',
             ].join('\n'),
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
               properties: {
-                hasQuestion: {
-                  type: Type.BOOLEAN,
-                  description: 'True if a readable practice or objective question is present; false otherwise.',
-                },
-                question: {
-                  type: Type.STRING,
-                  description: 'Clean recognized practice question text, or empty string if none.',
-                },
-                options: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'Visible answer choices formatted clearly, or empty array.',
-                },
-                correctOption: {
-                  type: Type.STRING,
-                  description: 'Single option letter like A, B, C, or D (or N/A if open-ended or none).',
-                },
-                answer: {
-                  type: Type.STRING,
-                  description: 'Concise text of the correct answer.',
-                },
-                explanation: {
-                  type: Type.STRING,
-                  description: 'Short factual explanation for why the answer is correct.',
-                },
-                confidence: {
-                  type: Type.NUMBER,
-                  description: 'Confidence score between 0.0 and 1.0.',
-                },
-                ambiguity: {
-                  type: Type.STRING,
-                  description: 'Any ambiguity, cut-off text, or missing diagram note; empty string if clear.',
-                },
-                isIncomplete: {
-                  type: Type.BOOLEAN,
-                  description: 'True if the question or options appear cut off or incomplete.',
-                },
+                hasQuestion: { type: Type.BOOLEAN },
+                question: { type: Type.STRING },
+                options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                correctOption: { type: Type.STRING },
+                answer: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                confidence: { type: Type.NUMBER },
+                ambiguity: { type: Type.STRING },
+                isIncomplete: { type: Type.BOOLEAN },
               },
               required: [
                 'hasQuestion',

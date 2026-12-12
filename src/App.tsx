@@ -7,6 +7,7 @@ import type {
   PracticeResultRecord,
   ScannerPipelineStatus,
   ScannerSettings,
+  ScanRegion,
   UsageStats,
 } from './types/study';
 import {
@@ -19,6 +20,7 @@ import {
   checkApiHealth,
   PracticeApiError,
 } from './services/api/practiceClient';
+import { computeContentFingerprint } from './utils/mcqParser';
 import { ContinuousScanner } from './components/ContinuousScanner';
 import { CompactResultPanel } from './components/CompactResultPanel';
 import { HomeView } from './components/HomeView';
@@ -38,6 +40,8 @@ const INITIAL_DIAGNOSTICS: PipelineDiagnostics = {
   detectorState: 'waiting-initial',
   lastSceneDelta: null,
   lastCaptureSizeKb: null,
+  lastOcrConfidence: null,
+  lastOcrDurationMs: null,
   apiHealthOk: null,
   apiConfigured: null,
   lastApiDurationMs: null,
@@ -60,7 +64,7 @@ export default function App() {
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Live Scanner + Compact Result Panel state
+  // Live Scanner + Result Panel state
   const [pipelineStatus, setPipelineStatus] = useState<ScannerPipelineStatus>('idle');
   const [statusDetail, setStatusDetail] = useState<string>('Ready to scan');
   const [parsedQuestion, setParsedQuestion] = useState<ParsedMcqQuestion | null>(null);
@@ -166,6 +170,14 @@ export default function App() {
     setView('scanner');
   };
 
+  const handleScanRegionChange = useCallback((nextRegion: ScanRegion) => {
+    setSettings((prev) => {
+      const updated = { ...prev, scanRegion: nextRegion };
+      void studyIndexedDb.saveSettings(updated).catch(() => undefined);
+      return updated;
+    });
+  }, []);
+
   const handleResultReady = useCallback(
     (record: PracticeResultRecord, source: 'live-ai' | 'cached', saveStatus: 'saved' | 'error') => {
       setActiveResult(record);
@@ -187,11 +199,35 @@ export default function App() {
     async (payload: { question: string; options: string[]; recognizedText: string }) => {
       setLastSubmittedPayload(payload);
       setAnalysisError(null);
+
+      // Check IndexedDB cache first for manual/corrected text submissions
+      const fingerprint = computeContentFingerprint(payload.question, payload.options);
+      try {
+        const cached = await studyIndexedDb.getCachedResult(fingerprint);
+        if (cached) {
+          setUsageStats((prev) => ({
+            ...prev,
+            totalCachedHits: prev.totalCachedHits + 1,
+          }));
+          setActiveResult({ ...cached, timestamp: new Date().toISOString() });
+          setResultSource('cached');
+          setHistorySaveStatus('saved');
+          setPipelineStatus('completed');
+          setStatusDetail('Loaded cached answer (0 tokens)');
+          return;
+        }
+      } catch {
+        // Proceed to live request if cache lookup fails
+      }
+
       setPipelineStatus('processing-question');
-      setStatusDetail('Processing practice question with AI...');
+      setStatusDetail('Solving question with AI...');
 
       try {
-        const res = await analyzePracticeQuestionRequest(payload);
+        const res = await analyzePracticeQuestionRequest({
+          ...payload,
+          maxOutputTokens: settings.maxOutputTokens,
+        });
         setPipelineStatus('preparing-explanation');
         setStatusDetail('Preparing explanation...');
 
@@ -203,6 +239,7 @@ export default function App() {
           fingerprint: res.fingerprint,
           question: res.data.question,
           recognizedText: payload.recognizedText,
+          sourceMode: 'manual',
           options: res.data.options.length > 0 ? res.data.options : payload.options,
           correctOption: res.data.correctOption,
           answer: res.data.answer,
@@ -262,19 +299,19 @@ export default function App() {
         }
       }
     },
-    []
+    [settings.maxOutputTokens]
   );
 
   const handleRetryAnalyze = async () => {
-    const payload = lastSubmittedPayload ?? (
-      parsedQuestion?.isValidPracticeQuestion
+    const payload =
+      lastSubmittedPayload ??
+      (parsedQuestion?.isValidPracticeQuestion
         ? {
             question: parsedQuestion.question,
             options: parsedQuestion.options,
             recognizedText: parsedQuestion.rawText,
           }
-        : null
-    );
+        : null);
     if (!payload) return;
     await submitQuestionForAnalysis(payload);
   };
@@ -329,13 +366,13 @@ export default function App() {
     <div className="min-h-screen bg-white text-[#171717] flex flex-col">
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      {/* Minimalist Top Bar (Desktop + Mobile) */}
+      {/* Top Bar: 3-zone contract */}
       <header className="sticky top-0 z-30 h-14 border-b border-[#E5E7EB] bg-white/95 backdrop-blur-md pt-safe">
-        <div className="max-w-[1520px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
+        <div className="max-w-[1360px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
           <button
             type="button"
             onClick={() => setView('home')}
-            className="flex items-center gap-2.5 text-left focus:outline-none whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6D5DFB] rounded-lg whitespace-nowrap shrink-0"
           >
             <span className="w-8 h-8 rounded-lg bg-[#6D5DFB] text-white flex items-center justify-center">
               <ScanLine className="w-4 h-4" aria-hidden="true" />
@@ -345,7 +382,6 @@ export default function App() {
             </span>
           </button>
 
-          {/* Desktop Navigation Links */}
           <nav aria-label="Main navigation" className="hidden md:flex items-center gap-6">
             {navItems.map((item) => {
               const active = view === item.id;
@@ -372,11 +408,10 @@ export default function App() {
             })}
           </nav>
 
-          {/* Single Primary Header Action */}
           <button
             type="button"
             onClick={handleStartScanning}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] text-white text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors"
+            className="min-h-[40px] px-4 py-2 rounded-xl bg-[#6D5DFB] hover:bg-[#5B4CE6] text-white text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors"
           >
             {view === 'scanner' ? 'Scanning Live' : 'START SCANNING'}
           </button>
@@ -384,14 +419,8 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className={`flex-1 ${view === 'scanner' ? 'pb-16 md:pb-4' : 'pb-20 md:pb-10'}`}>
-        <div
-          className={
-            view === 'scanner'
-              ? 'w-full'
-              : 'max-w-[1520px] mx-auto px-4 sm:px-6 py-5 sm:py-8'
-          }
-        >
+      <main className="flex-1 pb-20 md:pb-8">
+        <div className="max-w-[1360px] mx-auto px-3 sm:px-6 py-4 sm:py-6">
           {view === 'home' && (
             <HomeView
               recentItems={history}
@@ -408,51 +437,109 @@ export default function App() {
           )}
 
           {view === 'scanner' && (
-            <div className="space-y-4">
-              <div className="relative w-full">
-                {/* Full-Viewport Width & Height Live Camera Preview */}
-                <ContinuousScanner
-                  settings={settings}
-                  usageStats={usageStats}
-                  autoStartCamera
-                  onStatusChange={(status, detail) => {
-                    setPipelineStatus(status);
-                    setStatusDetail(detail);
-                  }}
-                  onParsedQuestionChange={setParsedQuestion}
-                  onResultReady={handleResultReady}
-                  onAnalysisError={setAnalysisError}
-                  onUsageUpdate={setUsageStats}
-                  onDiagnosticsChange={(patch) =>
-                    setDiagnostics((prev) => ({ ...prev, ...patch }))
-                  }
-                  onExit={() => setView('home')}
-                />
+            <div className="w-full max-w-7xl mx-auto px-2 sm:px-4 space-y-6">
+              {/* 1. Large Fitted Camera Preview */}
+              <ContinuousScanner
+                settings={settings}
+                usageStats={usageStats}
+                autoStartCamera
+                onStatusChange={(status, detail) => {
+                  setPipelineStatus(status);
+                  setStatusDetail(detail);
+                }}
+                onParsedQuestionChange={setParsedQuestion}
+                onResultReady={handleResultReady}
+                onAnalysisError={setAnalysisError}
+                onUsageUpdate={setUsageStats}
+                onScanRegionChange={handleScanRegionChange}
+                onDiagnosticsChange={(patch) =>
+                  setDiagnostics((prev) => ({ ...prev, ...patch }))
+                }
+                onExit={() => setView('home')}
+              />
 
-                {/* Compact Result Panel: Docked Cleanly Over Right Edge on Desktop, Stacked Below on Mobile */}
-                <div className="px-3 pt-3 lg:p-0 lg:absolute lg:top-14 lg:right-4 lg:z-20 lg:w-[390px] lg:max-h-[calc(100%-5.5rem)] lg:overflow-y-auto lg:rounded-2xl lg:shadow-xl">
-                  <CompactResultPanel
-                    status={pipelineStatus}
-                    statusDetail={statusDetail}
-                    parsedQuestion={parsedQuestion}
-                    result={activeResult}
-                    resultSource={resultSource}
-                    historySaveStatus={historySaveStatus}
-                    error={analysisError}
-                    onSubmitQuestion={(payload) => void submitQuestionForAnalysis(payload)}
-                    onRetryAnalyze={() => void handleRetryAnalyze()}
-                  />
+              {/* 2. AI Answer Display (Directly below camera preview) */}
+              {activeResult && (
+                <div className="rounded-2xl border border-[#16A34A]/30 bg-white p-5 sm:p-6 shadow-sm space-y-4">
+                  <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E5E7EB]">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#16A34A]">
+                      <span className="w-2 h-2 rounded-full bg-[#16A34A] animate-pulse" aria-hidden="true" />
+                      <span>AI Answer Ready</span>
+                    </div>
+                    <span className="text-xs text-[#52525B] font-mono-tabular">
+                      {activeResult.processingDurationMs} ms · {Math.round(activeResult.confidence * 100)}% confidence
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    <p className="text-sm sm:text-base font-semibold text-[#171717] leading-relaxed">
+                      {activeResult.question}
+                    </p>
+                    {activeResult.options.length > 0 && (
+                      <ul className="space-y-1.5 text-xs sm:text-sm">
+                        {activeResult.options.map((opt, idx) => {
+                          const isCorrectOpt =
+                            activeResult.correctOption !== 'N/A' &&
+                            new RegExp(`^[(]?${activeResult.correctOption}[).:\\s]`, 'i').test(opt.trim());
+                          return (
+                            <li
+                              key={idx}
+                              className={`rounded-xl px-3.5 py-2.5 border ${
+                                isCorrectOpt
+                                  ? 'border-[#16A34A]/40 bg-[#16A34A]/10 text-[#171717] font-medium'
+                                  : 'border-[#E5E7EB] bg-[#F7F8FA] text-[#52525B]'
+                              }`}
+                            >
+                              {opt}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+
+                  <hr className="border-[#E5E7EB]" />
+
+                  <div className="flex items-start gap-3.5">
+                    {activeResult.correctOption && activeResult.correctOption !== 'N/A' && (
+                      <div className="w-11 h-11 rounded-xl bg-[#16A34A]/10 border border-[#16A34A]/30 text-[#16A34A] font-display font-bold text-base flex items-center justify-center shrink-0">
+                        {activeResult.correctOption}
+                      </div>
+                    )}
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-xs font-medium text-[#16A34A]">Correct Answer</p>
+                      <p className="text-lg sm:text-xl font-semibold text-[#171717] leading-snug">
+                        {activeResult.answer}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#F7F8FA] border border-[#E5E7EB] p-4 space-y-1.5">
+                    <p className="text-xs font-medium text-[#52525B]">Explanation</p>
+                    <p className="text-sm text-[#171717] leading-relaxed">{activeResult.explanation}</p>
+                  </div>
                 </div>
-              </div>
+              )}
+
+              {/* 3. Recognized Text Preview & Review / Edit Panel (Below Answer Panel) */}
+              <CompactResultPanel
+                status={pipelineStatus}
+                statusDetail={statusDetail}
+                parsedQuestion={parsedQuestion}
+                result={null}
+                resultSource={resultSource}
+                historySaveStatus={historySaveStatus}
+                error={analysisError}
+                onSubmitQuestion={(payload) => void submitQuestionForAnalysis(payload)}
+                onRetryAnalyze={() => void handleRetryAnalyze()}
+              />
 
               {import.meta.env.DEV && (
-                <div className="px-3 sm:px-6">
-                  <DevDiagnosticsPanel
-                    pipelineStatus={pipelineStatus}
-                    diagnostics={diagnostics}
-                    onRefreshHealth={refreshHealthDiagnostics}
-                  />
-                </div>
+                <DevDiagnosticsPanel
+                  pipelineStatus={pipelineStatus}
+                  diagnostics={diagnostics}
+                  onRefreshHealth={refreshHealthDiagnostics}
+                />
               )}
             </div>
           )}
@@ -502,7 +589,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation (<= 15% cap) */}
+      {/* Mobile Bottom Navigation */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[#E5E7EB] bg-white/95 backdrop-blur-md pb-safe"

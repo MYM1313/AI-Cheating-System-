@@ -61,11 +61,17 @@ export function DevDiagnosticsPanel({
               </p>
             </div>
             <div className="p-2 rounded-lg bg-[#F7F8FA] border border-[#E5E7EB]">
-              <p className="text-[10px] text-[#737373]">Last Frame Capture</p>
-              <p className="font-medium text-[#171717]">
+              <p className="text-[10px] text-[#737373]">Last Crop &amp; Local OCR</p>
+              <p className="font-medium text-[#171717] truncate">
                 {diagnostics.lastCaptureSizeKb !== null
-                  ? `${diagnostics.lastCaptureSizeKb} KB JPEG`
-                  : 'None'}
+                  ? `${diagnostics.lastCaptureSizeKb} KB`
+                  : 'No crop'}
+                {diagnostics.lastOcrConfidence !== null
+                  ? ` · OCR ${diagnostics.lastOcrConfidence}%`
+                  : ''}
+                {diagnostics.lastOcrDurationMs !== null
+                  ? ` (${diagnostics.lastOcrDurationMs} ms)`
+                  : ''}
               </p>
             </div>
             <div className="p-2 rounded-lg bg-[#F7F8FA] border border-[#E5E7EB]">

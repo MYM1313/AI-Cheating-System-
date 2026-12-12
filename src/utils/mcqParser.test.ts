@@ -108,3 +108,29 @@ test('canTriggerAiAnalysis enforces cooldown throttling and session quota caps',
   assert.equal(capped.allowed, false);
   assert.equal(capped.reason, 'limit-reached');
 });
+
+test('parseMcqFromOcr preserves math symbols, superscripts, subscripts, and flags unbalanced expressions', () => {
+  const mathSample = [
+    'Q3. Solve x² + 2x₁ - 5 = 0 for x ≥ 0?',
+    'A. √6 - 1',
+    'B. π / 2',
+  ].join('\n');
+
+  const parsed = parseMcqFromOcr(mathSample, 0.88);
+  assert.equal(parsed.isValidPracticeQuestion, true);
+  assert.ok(parsed.question.includes('x²'));
+  assert.ok(parsed.question.includes('≥'));
+  assert.deepEqual(parsed.options, ['A. √6 - 1', 'B. π / 2']);
+
+  // Superscript unicode and caret notation yield the same normalized cache fingerprint
+  const fpUnicode = computeContentFingerprint('Solve x² + H₂O = 5', ['A. 1', 'B. 2']);
+  const fpAscii = computeContentFingerprint('Solve x^2 + H_2O = 5', ['A. 1', 'B. 2']);
+  assert.equal(fpUnicode, fpAscii);
+
+  const cutOffMath = 'Evaluate ∫ (x² + 1 dx\nA. x³/3 + x';
+  const uncertain = parseMcqFromOcr(cutOffMath, 0.72);
+  assert.equal(uncertain.isIncomplete, true);
+  assert.equal(uncertain.isUncertain, true);
+  assert.ok(uncertain.uncertaintyReasons.some((r) => r.includes('Unmatched parentheses')));
+});
+

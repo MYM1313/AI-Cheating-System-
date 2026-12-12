@@ -264,6 +264,11 @@ export async function executeAnalyzePracticeRequest(
       ? body.recognizedText.trim().slice(0, MAX_QUESTION_CHARS)
       : undefined;
 
+  const rawMaxTokens =
+    typeof body.maxOutputTokens === 'number' && Number.isFinite(body.maxOutputTokens)
+      ? Math.max(220, Math.min(700, Math.round(body.maxOutputTokens)))
+      : undefined;
+
   try {
     const result = await analyzePracticeQuestion({
       question: question || undefined,
@@ -273,6 +278,7 @@ export async function executeAnalyzePracticeRequest(
       mimeType: rawImageBase64
         ? (rawMimeType as 'image/jpeg' | 'image/png' | 'image/webp')
         : undefined,
+      maxOutputTokens: rawMaxTokens,
     });
 
     const durationMs = Math.round(performance.now() - start);
@@ -285,6 +291,7 @@ export async function executeAnalyzePracticeRequest(
     if (err instanceof GeminiServiceError) {
       return {
         status: err.status,
+        headers: err.retryAfterSec ? { 'Retry-After': String(err.retryAfterSec) } : undefined,
         body: { error: err.message, code: err.code },
       };
     }

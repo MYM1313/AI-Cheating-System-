@@ -1,5 +1,18 @@
 export type AppView = 'home' | 'scanner' | 'history' | 'settings';
 
+export type AnalysisMode = 'smart-hybrid' | 'text-only' | 'vision-fallback';
+
+export interface ScanRegion {
+  /** Normalized left offset (0..1) inside the visible video preview */
+  x: number;
+  /** Normalized top offset (0..1) inside the visible video preview */
+  y: number;
+  /** Normalized width (0.25..1) */
+  width: number;
+  /** Normalized height (0.2..1) */
+  height: number;
+}
+
 export type ScannerPipelineStatus =
   | 'idle'
   | 'camera-starting'
@@ -7,6 +20,7 @@ export type ScannerPipelineStatus =
   | 'watching-scene'
   | 'stabilizing'
   | 'capturing-frame'
+  | 'ocr-scanning'
   | 'processing-question'
   | 'preparing-explanation'
   | 'completed'
@@ -15,6 +29,7 @@ export type ScannerPipelineStatus =
   | 'duplicate'
   | 'throttled'
   | 'limit-reached'
+  | 'offline'
   | 'network-error'
   | 'quota-exceeded'
   | 'paused'
@@ -51,6 +66,8 @@ export interface PracticeResultRecord {
   fingerprint: string;
   question: string;
   recognizedText?: string;
+  ocrConfidence?: number;
+  sourceMode?: 'ocr-text' | 'vision-crop' | 'manual' | 'cached';
   options: string[];
   correctOption: string;
   answer: string;
@@ -70,7 +87,10 @@ export interface ScannerSettings {
   cooldownMs: number;
   imageMaxDimension: number;
   retainImagesOnRequest: boolean;
-  changeSensitivity: number; // 0.10 (sensitive) .. 0.22 (strict)
+  changeSensitivity: number;
+  analysisMode: AnalysisMode;
+  maxOutputTokens: number;
+  scanRegion: ScanRegion;
 }
 
 export interface UsageStats {
@@ -85,6 +105,8 @@ export interface PipelineDiagnostics {
   detectorState: string;
   lastSceneDelta: number | null;
   lastCaptureSizeKb: number | null;
+  lastOcrConfidence: number | null;
+  lastOcrDurationMs: number | null;
   apiHealthOk: boolean | null;
   apiConfigured: boolean | null;
   lastApiDurationMs: number | null;

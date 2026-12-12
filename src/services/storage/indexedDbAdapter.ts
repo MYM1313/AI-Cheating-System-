@@ -3,6 +3,7 @@ import type {
   ScannerSettings,
   UsageStats,
 } from '../../types/study';
+import { clampScanRegion, DEFAULT_SCAN_REGION } from '../vision/scanGeometry';
 
 const DB_NAME = 'continuous_practice_scanner_db';
 const DB_VERSION = 1;
@@ -11,13 +12,16 @@ const STORE_CACHE = 'cache';
 const STORE_META = 'meta';
 
 export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
-  samplingIntervalMs: 300,
+  samplingIntervalMs: 140,
   minOcrConfidence: 0.58,
-  maxRequestsPerSession: 40,
-  cooldownMs: 1200,
-  imageMaxDimension: 1024,
+  maxRequestsPerSession: 99999,
+  cooldownMs: 350,
+  imageMaxDimension: 1920,
   retainImagesOnRequest: false,
-  changeSensitivity: 0.06,
+  changeSensitivity: 0.03,
+  analysisMode: 'smart-hybrid',
+  maxOutputTokens: 500,
+  scanRegion: DEFAULT_SCAN_REGION,
 };
 
 export const DEFAULT_USAGE_STATS: UsageStats = {
@@ -188,7 +192,11 @@ export class IndexedDbStudyStorage implements StudyStorageAdapter {
       'readonly',
       (store) => store.get('settings')
     );
-    return { ...DEFAULT_SCANNER_SETTINGS, ...(row?.value ?? {}) };
+    const merged = { ...DEFAULT_SCANNER_SETTINGS, ...(row?.value ?? {}) };
+    return {
+      ...merged,
+      scanRegion: clampScanRegion(merged.scanRegion ?? DEFAULT_SCAN_REGION),
+    };
   }
 
   async saveSettings(settings: ScannerSettings): Promise<void> {

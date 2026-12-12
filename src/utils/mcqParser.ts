@@ -1,19 +1,72 @@
 import type { ParsedMcqQuestion } from '../types/study';
 
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '⁰': '^0',
+  '¹': '^1',
+  '²': '^2',
+  '³': '^3',
+  '⁴': '^4',
+  '⁵': '^5',
+  '⁶': '^6',
+  '⁷': '^7',
+  '⁸': '^8',
+  '⁹': '^9',
+  '⁺': '^+',
+  '⁻': '^-',
+  'ⁿ': '^n',
+};
+
+const SUBSCRIPT_MAP: Record<string, string> = {
+  '₀': '_0',
+  '₁': '_1',
+  '₂': '_2',
+  '₃': '_3',
+  '₄': '_4',
+  '₅': '_5',
+  '₆': '_6',
+  '₇': '_7',
+  '₈': '_8',
+  '₉': '_9',
+  '₊': '_+',
+  '₋': '_-',
+};
+
 /**
- * Normalizes OCR text so minor whitespace, punctuation, or smart-quote
- * variance produces identical normalized output while preserving math symbols.
+ * Normalizes OCR text for canonical deduplication/caching while preserving
+ * mathematical operators, superscripts/subscripts, and Greek symbols.
  */
 export function normalizePracticeText(text: string): string {
-  return text
+  let out = text;
+  for (const [glyph, ascii] of Object.entries(SUPERSCRIPT_MAP)) {
+    out = out.split(glyph).join(ascii);
+  }
+  for (const [glyph, ascii] of Object.entries(SUBSCRIPT_MAP)) {
+    out = out.split(glyph).join(ascii);
+  }
+
+  return out
     .normalize('NFKC')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2212/g, '-')
     .replace(/\s+/g, ' ')
     .replace(/\s+([?.!,;:])/g, '$1')
     .trim()
     .toLowerCase();
+}
+
+/**
+ * Preserves readable Unicode math glyphs in displayed text while normalizing
+ * stray OCR spacing and smart quotes.
+ */
+function cleanDisplayLine(line: string): string {
+  return line
+    .normalize('NFC')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -47,19 +100,32 @@ export function computeContentFingerprint(question: string, options: string[] = 
 function expandInlineOptions(lines: string[]): string[] {
   const expanded: string[] = [];
   // Match option labels preceded by whitespace or start of string: " A. ", " B) ", " (C) "
-  const inlineOptionSplit = /(?:^|\s+)(\(?[A-E][).:\]]\s+)/g;
+  const inlineOptionSplit = /(?:^|\s+)(\(?[A-Ea-e][).:\]]\s+)/g;
 
   for (const line of lines) {
     const matches = Array.from(line.matchAll(inlineOptionSplit));
-    if (matches.length >= 2 || (matches.length === 1 && (matches[0].index ?? 0) > 8)) {
-      const firstIdx = matches[0].index ?? 0;
+    // Require uppercase option markers when splitting mid-line, or >=2 markers,
+    // so prose like "e.g." or "(a) variable" inside math isn't split accidentally.
+    const validMarkers = matches.filter((m) => {
+      const tok = m[1]?.trim() ?? '';
+      return /^[(\[]?[A-E][).:\]]/.test(tok) || matches.length >= 2;
+    });
+
+    if (
+      validMarkers.length >= 2 ||
+      (validMarkers.length === 1 && (validMarkers[0].index ?? 0) > 8)
+    ) {
+      const firstIdx = validMarkers[0].index ?? 0;
       const prefix = line.slice(0, firstIdx).trim();
       if (prefix) {
         expanded.push(prefix);
       }
-      for (let i = 0; i < matches.length; i++) {
-        const start = matches[i].index ?? 0;
-        const end = i + 1 < matches.length ? (matches[i + 1].index ?? line.length) : line.length;
+      for (let i = 0; i < validMarkers.length; i++) {
+        const start = validMarkers[i].index ?? 0;
+        const end =
+          i + 1 < validMarkers.length
+            ? (validMarkers[i + 1].index ?? line.length)
+            : line.length;
         const segment = line.slice(start, end).trim();
         if (segment) {
           expanded.push(segment);
@@ -81,10 +147,26 @@ function isNoiseHeaderOrPageNumber(line: string): boolean {
   if (!trimmed) return true;
   if (/^(?:page|pg\.?|p\.?)\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(trimmed)) return true;
   if (/^[-–—]?\s*\d{1,4}\s*[-–—]?$/.test(trimmed)) return true;
-  if (/^(?:chapter|section|unit|module)\s+\d+(?:\s*[-:]\s*.*)?$/i.test(trimmed) && !/\?/.test(trimmed)) {
+  if (
+    /^(?:chapter|section|unit|module)\s+\d+(?:\s*[-:]\s*.*)?$/i.test(trimmed) &&
+    !/\?/.test(trimmed)
+  ) {
     return trimmed.length < 40;
   }
   return false;
+}
+
+function hasUnbalancedDelimiters(text: string): boolean {
+  let parens = 0;
+  let brackets = 0;
+  for (const ch of text) {
+    if (ch === '(') parens++;
+    else if (ch === ')') parens--;
+    else if (ch === '[') brackets++;
+    else if (ch === ']') brackets--;
+    if (parens < 0 || brackets < 0) return true;
+  }
+  return parens !== 0 || brackets !== 0;
 }
 
 /**
@@ -101,10 +183,9 @@ export function parseMcqFromOcr(
   );
 
   const initialLines = rawText
-    .normalize('NFKC')
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .map(cleanDisplayLine)
     .filter((line) => line.length > 0 && !isNoiseHeaderOrPageNumber(line));
 
   if (initialLines.length === 0) {
@@ -118,20 +199,21 @@ export function parseMcqFromOcr(
       isUncertain: false,
       isIncomplete: false,
       uncertaintyReasons: [],
-      validationError: 'No readable text detected in the frame.',
+      validationError: 'No readable text detected in the scan region.',
       fingerprint: '',
     };
   }
 
   const lines = expandInlineOptions(initialLines);
   const optionRegex = /^(?:[A-Ea-e][).:\]]\s+|[(][A-Ea-e][)]\s+|[1-5][).]\s+)(.+)$/;
+  const letterOptionStart = /^(?:[A-Ea-e][).:\]]|[(][A-Ea-e][)])\s+/;
   const questionLines: string[] = [];
   const options: string[] = [];
   let inOptions = false;
 
   for (const line of lines) {
     const optMatch = line.match(optionRegex);
-    if (optMatch && (inOptions || /^[A-Ea-e][).:\]]|[(][A-Ea-e][)]/.test(line))) {
+    if (optMatch && (inOptions || letterOptionStart.test(line))) {
       inOptions = true;
       options.push(line);
     } else if (inOptions && options.length > 0) {
@@ -148,28 +230,36 @@ export function parseMcqFromOcr(
     .trim();
 
   const uncertaintyReasons: string[] = [];
-  const alphaCount = (question.match(/[a-zA-Z0-9]/g) ?? []).length;
+  const symbolAwareCount = (
+    question.match(/[a-zA-Z0-9+\-*/=^_<>±×÷≤≥≠≈√∑∫πθαβγΔ∞₀-₉⁰-⁹]/g) ?? []
+  ).length;
+  const alphaNumCount = (question.match(/[a-zA-Z0-9]/g) ?? []).length;
   const nonSpaceCount = question.replace(/\s/g, '').length;
-  const alphaRatio = nonSpaceCount > 0 ? alphaCount / nonSpaceCount : 0;
+  const validDensity = nonSpaceCount > 0 ? symbolAwareCount / nonSpaceCount : 0;
+
+  const hasMathExpression =
+    /[=+\-*/^_√∑∫±×÷≤≥≠≈]/.test(question) && /\d|[xyzabcn]/i.test(question);
 
   const hasQuestionPrompt =
     /\?$/.test(question) ||
-    /^(?:what|which|who|when|where|why|how|solve|calculate|find|determine|identify|select|choose|explain|evaluate|simplify|compute|if)\b/i.test(
+    /^(?:q\.?\s*\d+|\(\d+\)|\d+[).])\s+/i.test(question) ||
+    /^(?:what|which|who|when|where|why|how|solve|calculate|find|determine|identify|select|choose|explain|evaluate|simplify|compute|if|prove|state|true or false)\b/i.test(
       question
     ) ||
-    /\b(?:is equal to|equals|stands for|represents|defined as|referred to as|closest to|True or False)\b/i.test(
+    /\b(?:is equal to|equals|stands for|represents|defined as|referred to as|closest to|True or False|derivative of|integral of|value of)\b/i.test(
       question
-    );
+    ) ||
+    hasMathExpression;
 
   const hasMultipleOptions = options.length >= 2;
-  const hasEnoughWords = question.split(/\s+/).filter(Boolean).length >= 3;
+  const hasEnoughTokens = question.split(/\s+/).filter(Boolean).length >= 2;
 
   // Reject arbitrary desk labels, short fragments, or random non-question text
   const isPracticeCandidate =
-    question.length >= 10 &&
-    alphaCount >= 7 &&
-    alphaRatio >= 0.45 &&
-    hasEnoughWords &&
+    question.length >= 8 &&
+    alphaNumCount >= 4 &&
+    validDensity >= 0.42 &&
+    hasEnoughTokens &&
     (hasMultipleOptions || hasQuestionPrompt);
 
   if (!isPracticeCandidate) {
@@ -180,11 +270,14 @@ export function parseMcqFromOcr(
       options,
       confidence,
       isValidPracticeQuestion: false,
-      isUncertain: false,
+      isUncertain: confidence < minConfidence,
       isIncomplete: true,
-      uncertaintyReasons: [],
+      uncertaintyReasons:
+        confidence < minConfidence
+          ? [`Low OCR confidence (${Math.round(confidence * 100)}%). Hold steady or use Review / Edit.`]
+          : [],
       validationError:
-        'Recognized text does not look like a complete practice question. Review or edit the text to submit.',
+        'Recognized text does not look like a complete practice question. Adjust the scan box or edit below.',
       fingerprint: '',
     };
   }
@@ -192,7 +285,9 @@ export function parseMcqFromOcr(
   let isIncomplete = false;
 
   if (confidence < minConfidence) {
-    uncertaintyReasons.push(`Low OCR confidence (${Math.round(confidence * 100)}%). Review text or hold steady.`);
+    uncertaintyReasons.push(
+      `Low OCR confidence (${Math.round(confidence * 100)}%). Check math symbols or wording before trusting.`
+    );
   }
 
   if (/\.\.\.$/.test(question) || /\[illegible\]|\?\?\?/i.test(question)) {
@@ -200,14 +295,22 @@ export function parseMcqFromOcr(
     uncertaintyReasons.push('Question appears truncated or partially obscured.');
   }
 
-  if (/which of the following|select the best|choose the correct/i.test(question) && options.length < 2) {
+  if (hasUnbalancedDelimiters(question)) {
+    isIncomplete = true;
+    uncertaintyReasons.push('Unmatched parentheses or brackets detected; part of the expression may be cut off.');
+  }
+
+  if (
+    /which of the following|select the best|choose the correct/i.test(question) &&
+    options.length < 2
+  ) {
     isIncomplete = true;
     uncertaintyReasons.push('Multiple-choice prompt detected without readable options.');
   }
 
   if (options.length === 1) {
     isIncomplete = true;
-    uncertaintyReasons.push('Only one answer option detected; full options may be out of frame.');
+    uncertaintyReasons.push('Only one answer option detected; remaining options may be outside the scan region.');
   }
 
   const normalizedText = normalizePracticeText([question, ...options].join(' '));

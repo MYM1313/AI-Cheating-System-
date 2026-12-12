@@ -1,14 +1,22 @@
+import type { ScanRegion } from '../../types/study';
 import { devLog } from '../../utils/devLogger';
 import {
   buildSignatureFromGrayscale,
   type FrameThumbSignature,
 } from './sceneChangeDetector';
+import {
+  DEFAULT_SCAN_REGION,
+  mapScanRegionToSourceRect,
+  preprocessRgbaForOcr,
+  type AdaptiveEnhanceMetrics,
+} from './scanGeometry';
 
 export interface PreparedCanvasFrame {
   canvas: HTMLCanvasElement;
   width: number;
   height: number;
   isBlankFrame: boolean;
+  metrics: AdaptiveEnhanceMetrics;
   meanLuminance: number;
   contrastStdDev: number;
   snapshotDataUrl?: string;
@@ -26,13 +34,44 @@ export interface VisionJpegCapture {
 
 export interface FramePreprocessOptions {
   maxDimension: number;
+  scanRegion?: ScanRegion;
+  objectFit?: 'contain' | 'cover';
+  viewportWidth?: number;
+  viewportHeight?: number;
   includeSnapshotDataUrl?: boolean;
 }
 
 const THUMB_W = 96;
 const THUMB_H = 72;
+
 let thumbCanvas: HTMLCanvasElement | null = null;
 let thumbCtx: CanvasRenderingContext2D | null = null;
+let ocrCanvas: HTMLCanvasElement | null = null;
+let ocrCtx: CanvasRenderingContext2D | null = null;
+let visionCanvas: HTMLCanvasElement | null = null;
+let visionCtx: CanvasRenderingContext2D | null = null;
+let snapCanvas: HTMLCanvasElement | null = null;
+let snapCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Releases cached offscreen canvas backing stores when ending a scanning session.
+ */
+export function releaseFrameProcessorBuffers(): void {
+  for (const canvas of [thumbCanvas, ocrCanvas, visionCanvas, snapCanvas]) {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+  thumbCanvas = null;
+  thumbCtx = null;
+  ocrCanvas = null;
+  ocrCtx = null;
+  visionCanvas = null;
+  visionCtx = null;
+  snapCanvas = null;
+  snapCtx = null;
+}
 
 /**
  * Verifies video readiness before capturing an image frame.
@@ -48,10 +87,14 @@ export function isVideoElementReady(video: HTMLVideoElement | null): video is HT
 }
 
 /**
- * Samples a 96x72 grayscale signature from the central scanning-frame region
+ * Samples a 96x72 grayscale signature strictly inside the active scan region
  * for sub-millisecond local scene-change and motion-stability checks.
  */
-export function sampleVideoSignature(video: HTMLVideoElement): FrameThumbSignature | null {
+export function sampleVideoSignature(
+  video: HTMLVideoElement,
+  scanRegion: ScanRegion = DEFAULT_SCAN_REGION,
+  objectFit: 'contain' | 'cover' = 'contain'
+): FrameThumbSignature | null {
   if (!isVideoElementReady(video)) return null;
 
   if (!thumbCanvas) {
@@ -62,62 +105,87 @@ export function sampleVideoSignature(video: HTMLVideoElement): FrameThumbSignatu
   }
   if (!thumbCtx) return null;
 
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  const sx = Math.round(vw * 0.07);
-  const sy = Math.round(vh * 0.1);
-  const sw = Math.max(1, Math.round(vw * 0.86));
-  const sh = Math.max(1, Math.round(vh * 0.8));
+  const rect = mapScanRegionToSourceRect({
+    sourceWidth: video.videoWidth,
+    sourceHeight: video.videoHeight,
+    viewportWidth: video.clientWidth,
+    viewportHeight: video.clientHeight,
+    objectFit,
+    region: scanRegion,
+  });
 
-  thumbCtx.drawImage(video, sx, sy, sw, sh, 0, 0, THUMB_W, THUMB_H);
+  thumbCtx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, THUMB_W, THUMB_H);
   const { data } = thumbCtx.getImageData(0, 0, THUMB_W, THUMB_H);
   const gray = new Uint8Array(THUMB_W * THUMB_H);
 
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    gray[p] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    gray[p] = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
   }
 
   return buildSignatureFromGrayscale(gray, THUMB_W, THUMB_H);
 }
 
 /**
- * Captures a crisp, size-bounded JPEG frame from a live video or decoded image
- * for direct multimodal Gemini Vision question recognition.
+ * Captures a crisp, scan-region-cropped, size-bounded JPEG frame from a live video or image
+ * for Gemini Vision fallback when local OCR uncertainty is high.
  */
 export function captureJpegForVision(
   source: HTMLVideoElement | HTMLImageElement,
   srcWidth: number,
   srcHeight: number,
   maxDimension = 1024,
-  quality = 0.84
+  quality = 0.85,
+  cropOptions?: {
+    scanRegion?: ScanRegion;
+    objectFit?: 'contain' | 'cover';
+    viewportWidth?: number;
+    viewportHeight?: number;
+  }
 ): VisionJpegCapture {
   if (srcWidth <= 0 || srcHeight <= 0) {
     throw new Error('Cannot capture frame from zero-dimension source.');
   }
 
-  const maxDim = Math.max(480, Math.min(1600, maxDimension));
-  const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
-  const width = Math.max(1, Math.round(srcWidth * scale));
-  const height = Math.max(1, Math.round(srcHeight * scale));
+  const rect = cropOptions?.scanRegion
+    ? mapScanRegionToSourceRect({
+        sourceWidth: srcWidth,
+        sourceHeight: srcHeight,
+        viewportWidth: cropOptions.viewportWidth,
+        viewportHeight: cropOptions.viewportHeight,
+        objectFit: cropOptions.objectFit ?? 'contain',
+        region: cropOptions.scanRegion,
+      })
+    : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
+  const maxDim = Math.max(480, Math.min(1600, maxDimension));
+  const scale = Math.min(1.5, maxDim / Math.max(rect.sw, rect.sh));
+  const targetScale = scale > 1 ? Math.min(1.35, scale) : scale;
+  const width = Math.max(1, Math.round(rect.sw * targetScale));
+  const height = Math.max(1, Math.round(rect.sh * targetScale));
+
+  if (!visionCanvas) {
+    visionCanvas = document.createElement('canvas');
+    visionCtx = visionCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!visionCanvas || !visionCtx) {
     throw new Error('Canvas 2D context is unavailable.');
   }
 
-  ctx.drawImage(source, 0, 0, width, height);
+  if (visionCanvas.width !== width) visionCanvas.width = width;
+  if (visionCanvas.height !== height) visionCanvas.height = height;
 
-  // Quick sampled blank-frame check before encoding
-  const { data } = ctx.getImageData(0, 0, width, height);
+  visionCtx.imageSmoothingEnabled = true;
+  visionCtx.imageSmoothingQuality = 'high';
+  visionCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+
+  // Sampled luminance/contrast check
+  const { data } = visionCtx.getImageData(0, 0, width, height);
   const sampleStep = 16;
   let sum = 0;
   let count = 0;
   const lumSamples: number[] = [];
   for (let i = 0; i < data.length; i += 4 * sampleStep) {
-    const y = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    const y = Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]);
     lumSamples.push(y);
     sum += y;
     count++;
@@ -129,9 +197,9 @@ export function captureJpegForVision(
     sqDiff += d * d;
   }
   const stdDev = Math.sqrt(sqDiff / Math.max(1, count));
-  const isBlankFrame = stdDev < 5.5 || mean < 6 || (mean > 252 && stdDev < 8);
+  const isBlankFrame = stdDev < 4.5 || mean < 6 || (mean > 252 && stdDev < 7);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const dataUrl = visionCanvas.toDataURL('image/jpeg', quality);
   const base64 = dataUrl.split(',')[1] ?? '';
   const sizeKb = Math.round((base64.length * 3) / 4 / 1024);
 
@@ -180,8 +248,9 @@ export async function captureImageBlobForVision(
 }
 
 /**
- * Draws a video frame or image element onto an offscreen canvas, applies
- * cross-browser grayscale + percentile contrast normalization, and checks for blank frames.
+ * Crops the scan region onto a reusable offscreen canvas, upscales small crops
+ * cleanly when needed, and applies edge-preserving denoise + adaptive illumination
+ * normalization for high-accuracy OCR on small text, math symbols, and uneven lighting.
  */
 export function extractAndPreprocessFrame(
   source: HTMLVideoElement | HTMLImageElement,
@@ -193,88 +262,69 @@ export function extractAndPreprocessFrame(
     throw new Error('Cannot extract frame from a source with zero dimensions.');
   }
 
-  const maxDim = Math.max(320, Math.min(2048, options.maxDimension));
-  const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
-  const width = Math.max(1, Math.round(srcWidth * scale));
-  const height = Math.max(1, Math.round(srcHeight * scale));
+  const rect = options.scanRegion
+    ? mapScanRegionToSourceRect({
+        sourceWidth: srcWidth,
+        sourceHeight: srcHeight,
+        viewportWidth: options.viewportWidth,
+        viewportHeight: options.viewportHeight,
+        objectFit: options.objectFit ?? 'contain',
+        region: options.scanRegion,
+      })
+    : { sx: 0, sy: 0, sw: srcWidth, sh: srcHeight };
+
+  const maxDim = Math.max(640, Math.min(1800, options.maxDimension));
+  // Gently upscale smaller crops (up to 1.6x) so 8pt-10pt text & superscripts gain OCR pixel height
+  const desiredMax = Math.max(960, maxDim);
+  const rawScale = desiredMax / Math.max(rect.sw, rect.sh);
+  const scale = rect.sw < 720 ? Math.min(1.6, Math.max(1, rawScale)) : Math.min(1, rawScale);
+  const width = Math.max(1, Math.round(rect.sw * scale));
+  const height = Math.max(1, Math.round(rect.sh * scale));
 
   let snapshotDataUrl: string | undefined;
   if (options.includeSnapshotDataUrl) {
-    const snapCanvas = document.createElement('canvas');
-    snapCanvas.width = width;
-    snapCanvas.height = height;
-    const snapCtx = snapCanvas.getContext('2d');
-    if (snapCtx) {
-      snapCtx.drawImage(source, 0, 0, width, height);
-      snapshotDataUrl = snapCanvas.toDataURL('image/jpeg', 0.78);
+    if (!snapCanvas) {
+      snapCanvas = document.createElement('canvas');
+      snapCtx = snapCanvas.getContext('2d');
+    }
+    if (snapCanvas && snapCtx) {
+      if (snapCanvas.width !== width) snapCanvas.width = width;
+      if (snapCanvas.height !== height) snapCanvas.height = height;
+      snapCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
+      snapshotDataUrl = snapCanvas.toDataURL('image/jpeg', 0.8);
     }
   }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
+  if (!ocrCanvas) {
+    ocrCanvas = document.createElement('canvas');
+    ocrCtx = ocrCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!ocrCanvas || !ocrCtx) {
     throw new Error('Canvas 2D context is unavailable.');
   }
 
-  ctx.drawImage(source, 0, 0, width, height);
+  if (ocrCanvas.width !== width) ocrCanvas.width = width;
+  if (ocrCanvas.height !== height) ocrCanvas.height = height;
 
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
-  const pixelCount = width * height;
-  const lum = new Uint8Array(pixelCount);
+  ocrCtx.imageSmoothingEnabled = true;
+  ocrCtx.imageSmoothingQuality = 'high';
+  ocrCtx.drawImage(source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, width, height);
 
-  let sum = 0;
-  let minVal = 255;
-  let maxVal = 0;
+  const imageData = ocrCtx.getImageData(0, 0, width, height);
+  const metrics = preprocessRgbaForOcr(imageData.data, width, height);
 
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    const y = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-    lum[p] = y;
-    sum += y;
-    if (y < minVal) minVal = y;
-    if (y > maxVal) maxVal = y;
-  }
-
-  const meanLuminance = sum / pixelCount;
-  let sqDiffSum = 0;
-  let sampled = 0;
-  for (let p = 0; p < pixelCount; p += 4) {
-    const diff = lum[p] - meanLuminance;
-    sqDiffSum += diff * diff;
-    sampled++;
-  }
-  const contrastStdDev = Math.sqrt(sqDiffSum / Math.max(1, sampled));
-
-  const isBlankFrame =
-    contrastStdDev < 5.5 || meanLuminance < 5 || (meanLuminance > 253 && contrastStdDev < 8);
-
-  if (!isBlankFrame) {
-    const effectiveMin = Math.max(0, minVal + Math.round((maxVal - minVal) * 0.04));
-    const effectiveMax = Math.min(255, maxVal - Math.round((maxVal - minVal) * 0.02));
-    const range = Math.max(24, effectiveMax - effectiveMin);
-
-    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-      const stretched = Math.max(
-        0,
-        Math.min(255, Math.round(((lum[p] - effectiveMin) * 255) / range))
-      );
-      data[i] = stretched;
-      data[i + 1] = stretched;
-      data[i + 2] = stretched;
-      data[i + 3] = 255;
-    }
-    ctx.putImageData(imageData, 0, 0);
+  if (!metrics.isBlankFrame) {
+    ocrCtx.putImageData(imageData, 0, 0);
   }
 
   return {
-    canvas,
+    canvas: ocrCanvas,
     width,
     height,
-    isBlankFrame,
-    meanLuminance,
-    contrastStdDev,
+    isBlankFrame: metrics.isBlankFrame,
+    metrics,
+    meanLuminance: metrics.meanLuminance,
+    contrastStdDev: metrics.contrastStdDev,
     snapshotDataUrl,
   };
 }

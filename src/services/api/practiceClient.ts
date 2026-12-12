@@ -8,6 +8,7 @@ export interface AnalyzePayload {
   recognizedText?: string;
   imageBase64?: string;
   mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
+  maxOutputTokens?: number;
 }
 
 export interface AnalyzeClientResult {
@@ -26,13 +27,44 @@ export type PracticeApiErrorCode =
 export class PracticeApiError extends Error {
   readonly code: PracticeApiErrorCode;
   readonly status?: number;
+  readonly retryAfterMs?: number;
 
-  constructor(message: string, code: PracticeApiErrorCode, status?: number) {
+  constructor(
+    message: string,
+    code: PracticeApiErrorCode,
+    status?: number,
+    retryAfterMs?: number
+  ) {
     super(message);
     this.name = 'PracticeApiError';
     this.code = code;
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+/**
+ * Parses an HTTP Retry-After header (seconds or HTTP-date) into milliseconds.
+ */
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(120_000, Math.round(seconds * 1000));
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const diff = parsedDate - nowMs;
+    if (diff > 0) {
+      return Math.min(120_000, diff);
+    }
+  }
+
+  return undefined;
 }
 
 const inFlightRequests = new Map<string, Promise<AnalyzeClientResult>>();
@@ -77,7 +109,7 @@ export async function analyzePracticeQuestionRequest(
 
   const run = async (): Promise<AnalyzeClientResult> => {
     const start = performance.now();
-    const timeoutMs = options.timeoutMs ?? 22000;
+    const timeoutMs = options.timeoutMs ?? 24000;
     const controller = new AbortController();
 
     const onAbort = () => controller.abort();
@@ -104,6 +136,7 @@ export async function analyzePracticeQuestionRequest(
             recognizedText: payload.recognizedText,
             imageBase64: payload.imageBase64,
             mimeType: payload.mimeType,
+            maxOutputTokens: payload.maxOutputTokens,
           }),
           signal: controller.signal,
         });
@@ -117,6 +150,7 @@ export async function analyzePracticeQuestionRequest(
         );
       }
 
+      const retryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'));
       const body = (await response.json().catch(() => ({}))) as Partial<AnalyzeResponse> & {
         error?: string;
         code?: string;
@@ -131,13 +165,15 @@ export async function analyzePracticeQuestionRequest(
           throw new PracticeApiError(
             body.error || 'AI usage quota or rate limit exceeded. Wait briefly before retrying.',
             'QUOTA_EXCEEDED',
-            response.status
+            response.status,
+            retryAfterMs
           );
         }
         throw new PracticeApiError(
           body.error || `Analysis failed with HTTP ${response.status}.`,
           'API_ERROR',
-          response.status
+          response.status,
+          retryAfterMs
         );
       }
 
